@@ -5227,6 +5227,39 @@ function btKeep(device, connect, drop, label) {
   });
 }
 
+// Back on a profile, its devices reconnect without a click: each connect keeps the device id in the profile, and
+// showDevices asks the browser for the devices this site may already use. Needs getDevices (Chrome flag
+// enable-web-bluetooth-new-permissions-backend, or experimental-web-platform-features); without it, the click stays.
+function btRemember(kind, device) {
+  if (!current) return;
+  const d = current.bt ??= {};
+  const ids = kind === 'pad' ? [...new Set([...(d.pad ?? []), device.id])].slice(-2) : device.id; // two grips at most
+  if (JSON.stringify(d[kind]) === JSON.stringify(ids)) return;
+  d[kind] = ids;
+  persist();
+}
+const btWaiting = new Set();
+async function btAuto(p) {
+  if (!p?.bt || !navigator.bluetooth?.getDevices) return;
+  const known = await navigator.bluetooth.getDevices().catch(() => []);
+  const connect = { trainer:connectTrainer, hr:connectHr, pad:connectPad };
+  for (const [kind, ids] of Object.entries(p.bt)) for (const id of [ids].flat()) {
+    const device = known.find(d => d.id === id);
+    if (!device || device.gatt.connected || btWaiting.has(id)) continue;
+    btWaiting.add(id);
+    const ac = new AbortController();
+    // Chrome connects a remembered device only once it has heard it: wait for its advertisement (trainer awake).
+    const go = () => {
+      ac.abort();
+      if (device.gatt.connected) return btWaiting.delete(id); // clicked by hand meanwhile
+      connect[kind](device).then(() => toast(`${device.name ?? 'Appareil'} reconnecté`), () => {}).finally(() => btWaiting.delete(id));
+    };
+    device.addEventListener('advertisementreceived', go, { once:true });
+    if (device.watchAdvertisements) device.watchAdvertisements({ signal:ac.signal }).catch(go);
+    else go();
+  }
+}
+
 async function connectTrainer(again) {
   const device = again ?? await navigator.bluetooth.requestDevice({ filters:[{ services:[BT.FTMS] }, { services:[BT.CPS] }], optionalServices:[BT.FTMS, BT.CPS] });
   const server = await device.gatt.connect();
@@ -5255,6 +5288,7 @@ async function connectTrainer(again) {
     if (t.ctrl) { btWrite([0x20, 0xee, 0xfc]); btWrite(wahooSim(current?.weightKg + 8 || 83)) } // unlock, then rider weight for grades
   }
   btKeep(device, connectTrainer, () => { if (bt.trainer?.device === device) bt.trainer = null }, t.name);
+  btRemember('trainer', device);
   bt.sent = null; // the next drive sends the grade or the ERG target again
   renderSensors();
   if (!again) celebrate($('#devTrainer'), `🎉 ${t.name} connecté : pédale !`);
@@ -5267,6 +5301,7 @@ async function connectHr(again) {
   ch.addEventListener('characteristicvaluechanged', e => { const v = e.target.value; h.bpm = v.getUint8(0) & 1 ? v.getUint16(1, true) : v.getUint8(1); pushSensors() });
   await ch.startNotifications();
   btKeep(device, connectHr, () => { if (bt.hr?.device === device) bt.hr = null }, h.name);
+  btRemember('hr', device);
   bt.hr = h;
   renderSensors();
   if (!again) celebrate($('#devHr'), `❤️ ${h.name} connecté`);
@@ -5584,6 +5619,7 @@ async function connectPad(again) {
   }
   await (await svc.getCharacteristic(ZW.RX)).writeValueWithoutResponse(new TextEncoder().encode('RideOn'));
   btKeep(device, connectPad, () => { bt.pads = bt.pads.filter(x => x.device !== device) }, p.name);
+  btRemember('pad', device);
   bt.pads = [...bt.pads.filter(x => x.device.id !== device.id), p];
   gears.on = true;
   renderSensors();
@@ -5612,6 +5648,7 @@ function showDevices(p = current) {
   show('#devicesScreen');
   draw(p);
   renderSensors();
+  btAuto(p);
 }
 function renderSensors() {
   const ok = !!navigator.bluetooth, chip = (on, label) => h('span', { class:'dev-state' + (on ? ' on' : '') }, label);
